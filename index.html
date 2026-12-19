@@ -198,6 +198,7 @@
   /* ---------- region stats ---------- */
   .regions-card{margin-top:18px}
   .regions-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:16px;flex-wrap:wrap}
+  .regions-head .badge{white-space:normal;text-align:center;line-height:1.45}
   .regions-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(138px,1fr));gap:12px}
   .region-cell{
     border:1px solid var(--line-soft);border-radius:16px;padding:16px 10px;text-align:center;
@@ -924,7 +925,7 @@
     <nav class="topbar" aria-label="主要功能">
       <button class="pill" id="soundToggle" type="button"><span class="dot"></span><span id="soundLabel">音效開</span></button>
       <button class="pill" id="soundPreview" type="button">🎵 試聽音效</button>
-      <label class="volume-pill" for="volumeSlider" title="調整音效音量（會記住設定）"><span id="volumeIcon">🔊</span> 音量 <input type="range" id="volumeSlider" min="0" max="100" step="5" value="80" aria-label="音效音量"><span class="vol-val" id="volumeLabel">80%</span></label>
+      <label class="volume-pill" for="volumeSlider" title="調整音效音量（會記住設定，拉滿也不破聲）"><span id="volumeIcon">🔊</span> 音量 <input type="range" id="volumeSlider" min="0" max="100" step="5" value="80" aria-label="音效音量"><span class="vol-val" id="volumeLabel">80%</span></label>
       <button class="pill active" data-view="stage" type="button">🎯 抽獎主舞台</button>
       <button class="pill" data-view="people" type="button">👥 參賽者名單管理</button>
       <button class="pill" data-view="settings" type="button">⚙️ 獎項與區域設定</button>
@@ -989,7 +990,7 @@
     <section class="card regions-card" aria-label="各區剩餘可抽人數統計">
       <div class="regions-head">
         <h2>📊 各區剩餘可抽人數統計</h2>
-        <span class="badge" id="regionsBadge">涵蓋 8 大區域</span>
+        <span class="badge" id="regionsBadge">涵蓋 8 大區域・依各區參賽人數比例平衡分配獎項</span>
       </div>
       <div class="regions-grid" id="regionsGrid"></div>
     </section>
@@ -1288,28 +1289,55 @@ document.getElementById("modalOk").addEventListener("click",function(){
 });
 
 /* ---------- sound (WebAudio, all synthesized — no audio files) ----------
-   Signal chain: voices -> master gain (volume slider) -> compressor -> speakers,
-   with a generated-impulse reverb send so tones sound round, not buzzy. */
+   Anti-clipping chain (音效不破聲): voices -> master gain (slider, capped)
+   -> gentle glue compressor -> makeup gain -> soft-clip saturator (tanh,
+   only bends the loudest peaks) -> limiter -> ceiling gain -> speakers.
+   The tanh stage bounds every sample below 1.0 and the ceiling keeps the
+   final peak under ~0.94, so even with the volume slider at 100% and the
+   applause + drums + chord all stacking at once, the output cannot clip.
+   A generated-impulse reverb send keeps tones round, not buzzy. */
 var audioCtx=null, masterGain=null, reverbSend=null, noiseBuffer=null;
 function audioVolume(){
   var v=Number(state.volume);
   if(isNaN(v)) v=0.8;
   return Math.max(0,Math.min(1,v));
 }
+/* Slider curve with a hard cap: 100% still leaves headroom for the
+   limiter, so max volume is loud but never distorted. */
+function masterLevel(){
+  return state.soundOn?Math.pow(audioVolume(),1.25)*0.86:0;
+}
 function applyVolume(){
   if(masterGain&&audioCtx){
-    var target=state.soundOn?audioVolume()*0.9:0;
-    masterGain.gain.setTargetAtTime(target,audioCtx.currentTime,0.02);
+    var t=audioCtx.currentTime;
+    masterGain.gain.cancelScheduledValues(t);
+    masterGain.gain.setValueAtTime(masterGain.gain.value,t);
+    masterGain.gain.setTargetAtTime(masterLevel(),t,0.03);
   }
+}
+/* Gentle tanh soft-clip curve: near-identity for normal levels, smoothly
+   rounds off peaks instead of hard-clipping them (the 破聲 culprit). */
+function makeSoftClipCurve(){
+  var n=1024, curve=new Float32Array(n);
+  for(var i=0;i<n;i++){
+    var x=i/(n-1)*2-1;
+    curve[i]=Math.tanh(x*1.05)/Math.tanh(1.05)*0.94;
+  }
+  return curve;
 }
 function makeImpulse(ctx,dur,decay){
   var len=Math.floor(ctx.sampleRate*dur);
   var buffer=ctx.createBuffer(2,len,ctx.sampleRate);
   for(var ch=0;ch<2;ch++){
-    var data=buffer.getChannelData(ch);
+    var data=buffer.getChannelData(ch), last=0, peak=0.0001;
     for(var i=0;i<len;i++){
-      data[i]=(Math.random()*2-1)*Math.pow(1-i/len,decay);
+      /* One-pole smoothed noise: warm hall tail, no harsh hiss. */
+      last=last*0.55+(Math.random()*2-1)*0.45;
+      data[i]=last*Math.pow(1-i/len,decay);
+      if(Math.abs(data[i])>peak) peak=Math.abs(data[i]);
     }
+    var scale=0.75/peak;
+    for(var j=0;j<len;j++) data[j]*=scale;
   }
   return buffer;
 }
@@ -1320,23 +1348,49 @@ function ensureAudio(){
     try{ audioCtx=new AC(); }catch(e){ return null; }
     var ctx=audioCtx;
     masterGain=ctx.createGain();
-    masterGain.gain.value=state.soundOn?audioVolume()*0.9:0;
-    var comp=ctx.createDynamicsCompressor();
-    comp.threshold.value=-16; comp.knee.value=24; comp.ratio.value=8;
-    comp.attack.value=0.003; comp.release.value=0.24;
-    masterGain.connect(comp); comp.connect(ctx.destination);
+    masterGain.gain.value=masterLevel();
+    /* 1) Glue compressor: evens out stacked voices before they can peak. */
+    var glue=ctx.createDynamicsCompressor();
+    glue.threshold.value=-18; glue.knee.value=18; glue.ratio.value=3.5;
+    glue.attack.value=0.01; glue.release.value=0.24;
+    /* 2) Makeup gain restores body/loudness the trims removed. */
+    var makeup=ctx.createGain(); makeup.gain.value=1.4;
+    /* 3) Soft-clip saturator rounds the loudest peaks (no hard clipping). */
+    var shaper=ctx.createWaveShaper();
+    shaper.curve=makeSoftClipCurve(); shaper.oversample="2x";
+    /* 4) Limiter + ceiling: final peak stays safely below full scale. */
+    var limiter=ctx.createDynamicsCompressor();
+    limiter.threshold.value=-3; limiter.knee.value=3; limiter.ratio.value=12;
+    limiter.attack.value=0.002; limiter.release.value=0.16;
+    var ceiling=ctx.createGain(); ceiling.gain.value=0.94;
+    masterGain.connect(glue); glue.connect(makeup); makeup.connect(shaper);
+    shaper.connect(limiter); limiter.connect(ceiling);
+    ceiling.connect(ctx.destination);
     try{
       var conv=ctx.createConvolver();
-      conv.buffer=makeImpulse(ctx,1.9,2.6);
+      conv.buffer=makeImpulse(ctx,1.7,2.8);
       var verbFilter=ctx.createBiquadFilter();
-      verbFilter.type="lowpass"; verbFilter.frequency.value=5200;
-      reverbSend=ctx.createGain(); reverbSend.gain.value=0.22;
+      verbFilter.type="lowpass"; verbFilter.frequency.value=4200;
+      reverbSend=ctx.createGain(); reverbSend.gain.value=0.15;
       reverbSend.connect(verbFilter); verbFilter.connect(conv); conv.connect(masterGain);
     }catch(e){ reverbSend=null; }
     var nlen=ctx.sampleRate*2;
     noiseBuffer=ctx.createBuffer(1,nlen,ctx.sampleRate);
     var ndata=noiseBuffer.getChannelData(0);
-    for(var i=0;i<nlen;i++) ndata[i]=Math.random()*2-1;
+    /* Pinkish (one-pole low-passed) noise instead of raw white noise:
+       far less harsh on venue speakers. Mirrored into a palindrome so
+       the 2s loop seam is value-continuous — no click every loop. */
+    var half=Math.floor(nlen/2), nlast=0, npeak=0.0001, gen=new Float32Array(half);
+    for(var i=0;i<half;i++){
+      nlast=nlast*0.68+(Math.random()*2-1)*0.32;
+      gen[i]=nlast;
+      if(Math.abs(nlast)>npeak) npeak=Math.abs(nlast);
+    }
+    var nscale=0.9/npeak;
+    for(var j=0;j<half;j++){
+      ndata[j]=gen[j]*nscale;
+      ndata[nlen-1-j]=gen[j]*nscale;
+    }
   }
   if(audioCtx.state==="suspended"){
     var p=audioCtx.resume();
@@ -1354,8 +1408,9 @@ function voice(opts){
   var vol=opts.vol==null?0.15:opts.vol;
   var t=ctx.currentTime+(opts.when||0);
   var env=ctx.createGain();
-  var attack=Math.min(opts.attack==null?0.008:opts.attack,dur*0.45);
-  var peak=Math.max(0.0002,vol);
+  /* Minimum 4ms attack: still punchy, but no click/pop transient. */
+  var attack=Math.max(0.004,Math.min(opts.attack==null?0.008:opts.attack,dur*0.45));
+  var peak=Math.min(0.5,Math.max(0.0002,vol));
   env.gain.setValueAtTime(0.0001,t);
   env.gain.exponentialRampToValueAtTime(peak,t+attack);
   if(opts.hold&&opts.hold>attack&&opts.hold<dur){
@@ -1377,6 +1432,12 @@ function voice(opts){
     tail.connect(send); send.connect(reverbSend);
   }
   var partials=opts.partials||[[1,1,opts.type||"sine",0]];
+  /* Normalize stacked partials so their summed peak never exceeds vol —
+     previously horns/bells/ticks could peak at 1.4-1.6x their stated
+     volume and clip when several voices overlapped. */
+  var partialSum=0;
+  partials.forEach(function(part){ partialSum+=Math.abs(part[1]==null?1:part[1]); });
+  var partialScale=partialSum>1?1/partialSum:1;
   partials.forEach(function(part){
     var osc=ctx.createOscillator(), g=ctx.createGain();
     osc.type=part[2]||"sine";
@@ -1384,7 +1445,7 @@ function voice(opts){
     osc.frequency.setValueAtTime(Math.max(20,(opts.freq||440)*mult),t);
     if(opts.freqEnd) osc.frequency.exponentialRampToValueAtTime(Math.max(20,opts.freqEnd*mult),t+dur);
     if(part[3]) osc.detune.value=part[3];
-    g.gain.value=part[1]==null?1:part[1];
+    g.gain.value=(part[1]==null?1:part[1])*partialScale;
     osc.connect(g); g.connect(env);
     osc.start(t); osc.stop(t+dur+0.05);
   });
@@ -1404,8 +1465,8 @@ function noiseBurst(opts){
   if(opts.freqEnd) f.frequency.exponentialRampToValueAtTime(Math.max(40,opts.freqEnd),t+dur);
   f.Q.value=opts.q==null?0.8:opts.q;
   var env=ctx.createGain();
-  var attack=Math.min(opts.attack==null?0.01:opts.attack,dur*0.7);
-  var peak=Math.max(0.0002,opts.vol==null?0.05:opts.vol);
+  var attack=Math.max(0.003,Math.min(opts.attack==null?0.01:opts.attack,dur*0.7));
+  var peak=Math.min(0.5,Math.max(0.0002,opts.vol==null?0.05:opts.vol));
   env.gain.setValueAtTime(0.0001,t);
   env.gain.exponentialRampToValueAtTime(peak,t+attack);
   env.gain.exponentialRampToValueAtTime(0.0001,t+dur);
@@ -1422,118 +1483,128 @@ function tone(freq,dur,type,vol,when){
 }
 function drumHit(when,vol,deep){
   var v=vol||0.3;
-  voice({freq:deep?132:168,freqEnd:deep?44:52,dur:0.32,vol:v,when:when||0,attack:0.004,
-    filterFreq:900,reverb:0.12,partials:[[1,1,"sine",0],[2,0.25,"triangle",0]]});
-  noiseBurst({dur:0.05,vol:v*0.2,when:when||0,filterType:"lowpass",freq:1100,attack:0.002});
+  voice({freq:deep?132:168,freqEnd:deep?44:52,dur:0.32,vol:v,when:when||0,attack:0.005,
+    filterFreq:850,reverb:0.1,partials:[[1,1,"sine",0],[2,0.22,"triangle",0]]});
+  noiseBurst({dur:0.05,vol:v*0.14,when:when||0,filterType:"lowpass",freq:950,attack:0.003});
 }
 function heartbeatSound(when,vol){
   drumHit(when||0,vol||0.24,true);
   drumHit((when||0)+0.16,(vol||0.24)*0.6,true);
 }
 function hornNote(freq,when,dur,vol){
-  voice({freq:freq,dur:dur,vol:vol,when:when,attack:0.018,hold:dur*0.55,
-    filterFreq:2200,filterEnd:1500,reverb:0.5,
+  voice({freq:freq,dur:dur,vol:vol,when:when,attack:0.02,hold:dur*0.55,
+    filterFreq:2000,filterEnd:1400,reverb:0.4,
     partials:[[1,0.5,"sawtooth",0],[1,0.75,"triangle",5],[2,0.2,"sine",0]]});
 }
 function bellNote(freq,when,vol){
-  voice({freq:freq,dur:0.7,vol:vol,when:when,attack:0.004,reverb:0.65,
-    partials:[[1,1,"sine",0],[2.76,0.32,"sine",0],[5.4,0.1,"sine",0]]});
+  voice({freq:freq,dur:0.7,vol:vol,when:when,attack:0.005,reverb:0.5,
+    partials:[[1,1,"sine",0],[2.76,0.26,"sine",0],[5.4,0.06,"sine",0]]});
 }
-/* Crisp launch: whoosh + rising arpeggio + soft kick. */
+/* ---- Reel sound: one gentle, clean tick for the whole draw ----
+   No continuous noise bed and no loud mechanical clacks (開始滾動太吵雜):
+   accelerating, full-speed and decelerating all use the same soft tick
+   the deceleration phase always had. It simply gets denser as the reel
+   speeds up, ticks regularly at full speed, then gets sparser and
+   weaker while slowing down — so pressing 抽出得獎者 changes nothing
+   abruptly, the ticks just space out. Lock-in ding, then ~2s of
+   applause/cheer celebration (see fanfare). */
+var reelSoundMode="idle"; /* idle | spin | decel */
+/* Soft launch cue only — a clean low thud and a gentle rising tone,
+   no whoosh and no ratchet; the ticks themselves take over from here. */
 function startSound(){
   if(!state.soundOn) return;
   ensureAudio();
-  drumHit(0,0.22,false);
-  noiseBurst({dur:0.38,vol:0.09,filterType:"bandpass",freq:480,freqEnd:2600,q:1.1,attack:0.03,reverb:0.25});
-  [523.25,659.25,783.99,1046.5].forEach(function(f,i){
-    voice({freq:f,dur:0.24,vol:0.13,when:i*0.055,attack:0.006,reverb:0.35,
-      partials:[[1,1,"triangle",0],[2,0.22,"sine",3]]});
-  });
-  bellNote(1568,0.2,0.045);
+  reelSoundMode="spin";
+  drumHit(0,0.08,true);
+  voice({freq:392,freqEnd:587.33,dur:0.22,vol:0.045,attack:0.01,reverb:0.25,
+    partials:[[1,1,"triangle",0],[2,0.18,"sine",0]]});
 }
-/* Mechanical reel clack, one per name passing the centre window.
-   Density follows the reel: sparse while accelerating, a soft rapid
-   rattle at full speed (kept quiet so a long spin never gets annoying),
-   then clearer, slower clacks as it decelerates. vel = items/second. */
+/* One gentle tick per name passing the centre window, identical in
+   every phase. Density follows the reel speed on its own (denser while
+   accelerating, regular at full speed, sparser while decelerating) and
+   the volume only eases up slightly with speed, capped at the same
+   quiet level the deceleration ticks always peaked at. */
 var lastTickSoundAt=0;
 function tickSound(vel,remaining,force){
   if(!state.soundOn) return;
   var now=(window.performance&&performance.now)?performance.now():Date.now();
-  if(!force&&now-lastTickSoundAt<42) return;
+  if(!force&&now-lastTickSoundAt<40) return;
   lastTickSoundAt=now;
   var speed=Math.max(0,Math.min(1,(vel||0)/16));
-  var freq=430+speed*260;
-  voice({freq:freq,dur:0.04,vol:0.05-speed*0.028,attack:0.0015,
-    filterFreq:2400,reverb:0.05,
-    partials:[[1,1,"triangle",0],[2.7,0.28,"sine",0]]});
-  noiseBurst({dur:0.028,vol:0.03-speed*0.016,filterType:"bandpass",
-    freq:1700+speed*900,q:1.4,attack:0.001});
+  var v=0.013+0.034*speed;
+  voice({freq:500+speed*230,dur:0.035,vol:v,attack:0.004,
+    filterFreq:1800,reverb:0.03,
+    partials:[[1,1,"triangle",0],[2.7,0.16,"sine",0]]});
+  noiseBurst({dur:0.022,vol:v*0.45,filterType:"bandpass",
+    freq:1400+speed*500,q:1.2,attack:0.003});
 }
-/* Brake engaging when the operator presses 抽出得獎者: a soft clunk and a
-   descending whoosh, then the reel itself slows down. */
+/* Pressing 抽出得獎者: just a soft low thud marking the press; the same
+   gentle ticks continue, spacing out and weakening as the reel slows. */
 function stopSound(){
   if(!state.soundOn) return;
   ensureAudio();
-  drumHit(0,0.26,true);
-  noiseBurst({dur:0.5,vol:0.055,filterType:"bandpass",freq:2400,freqEnd:650,q:1.1,attack:0.02,reverb:0.2});
-  [880,659.25].forEach(function(f,i){
-    voice({freq:f,dur:0.22,vol:0.07,when:0.05+i*0.09,attack:0.005,reverb:0.3,
-      partials:[[1,1,"triangle",0],[2,0.2,"sine",3]]});
-  });
+  reelSoundMode="decel";
+  drumHit(0,0.09,true);
 }
-/* Definite "locked in" thud the instant the drum stops. */
+/* Definite lock-in: thud plus a clear ding the instant the drum stops. */
 function lockSound(){
+  reelSoundMode="idle";
   if(!state.soundOn) return;
-  drumHit(0,0.5,true);
-  voice({freq:196,freqEnd:147,dur:0.35,vol:0.15,attack:0.003,filterFreq:1600,reverb:0.3,
-    partials:[[1,1,"triangle",0],[2.76,0.3,"sine",0]]});
+  drumHit(0,0.34,true);
+  voice({freq:196,freqEnd:147,dur:0.35,vol:0.1,attack:0.005,filterFreq:1500,reverb:0.25,
+    partials:[[1,1,"triangle",0],[2.76,0.24,"sine",0]]});
   bellNote(1568,0.01,0.1);
-  bellNote(2093,0.03,0.055);
+  bellNote(2093,0.04,0.055);
 }
-/* Victory fanfare: horn arpeggio up, chord landing, sparkle bells.
-   Grand version (top / final prize): longer run, drum pattern, cymbal + cheer. */
+/* Celebration like the video: ~2 seconds of loud applause and cheering
+   (many randomized hand-claps over a crowd swell) with low drums and a
+   short congratulatory melody on top. Grand version (top / final prize)
+   runs longer with more claps, drums and a fuller chord. */
+function clapBurst(when,vol){
+  for(var i=0;i<3;i++){
+    noiseBurst({dur:0.05,vol:vol*(1-i*0.28),when:when+i*0.018,
+      filterType:"bandpass",freq:1250+Math.random()*650,q:1.0,
+      attack:0.003,reverb:0.22});
+  }
+}
+function applauseSound(delay,dur,grand){
+  var count=grand?105:72;
+  for(var i=0;i<count;i++){
+    var u=Math.pow(Math.random(),0.85);
+    var env=Math.sin(Math.PI*Math.min(1,u*1.06));
+    var vol=(0.02+Math.random()*0.038)*(0.4+0.6*env);
+    clapBurst(delay+u*dur,vol);
+  }
+  /* Crowd cheer swell underneath the clapping. */
+  noiseBurst({dur:dur,vol:grand?0.068:0.052,when:delay,filterType:"bandpass",
+    freq:840,freqEnd:1180,q:0.5,attack:0.2,reverb:0.35});
+  noiseBurst({dur:dur*0.92,vol:0.032,when:delay+0.06,filterType:"bandpass",
+    freq:1400,freqEnd:1050,q:0.6,attack:0.24,reverb:0.3});
+  noiseBurst({dur:dur*0.8,vol:0.024,when:delay+0.1,filterType:"lowpass",
+    freq:500,attack:0.18,reverb:0.25});
+}
 function fanfare(grand,delay){
   if(!state.soundOn) return;
   ensureAudio();
   var d=delay||0;
-  if(grand){
-    [392,523.25,659.25,783.99,1046.5,1318.5,1568].forEach(function(f,i){
-      hornNote(f,d+i*0.12,0.52,0.19);
-    });
-    [0,0.24,0.48,0.72].forEach(function(off,i){ drumHit(d+off,0.24+i*0.05,false); });
-    voice({freq:98,dur:1.0,vol:0.16,when:d,attack:0.01,hold:0.6,reverb:0.3,
-      partials:[[1,1,"sine",0],[2,0.4,"triangle",0]]});
-    voice({freq:130.81,dur:1.0,vol:0.13,when:d,attack:0.01,hold:0.6,reverb:0.3,
-      partials:[[1,1,"sine",0],[2,0.35,"triangle",0]]});
-    var chordAt=d+0.92;
-    [261.63,392,523.25,659.25,783.99,1046.5].forEach(function(f){
-      hornNote(f,chordAt,1.7,0.105);
-    });
-    drumHit(chordAt,0.5,true);
-    drumHit(chordAt+0.28,0.32,false);
-    noiseBurst({dur:1.3,vol:0.055,when:chordAt,filterType:"highpass",freq:6200,attack:0.005,reverb:0.4});
-    noiseBurst({dur:1.9,vol:0.05,when:chordAt,filterType:"bandpass",freq:850,freqEnd:1350,q:0.55,attack:0.35,reverb:0.35});
-    noiseBurst({dur:1.6,vol:0.034,when:chordAt+0.1,filterType:"bandpass",freq:1500,freqEnd:1100,q:0.7,attack:0.3,reverb:0.3});
-    [1568,2093,2637,2093,3136].forEach(function(f,i){ bellNote(f,chordAt+0.15+i*0.09,0.045); });
-    bellNote(1568,chordAt+0.85,0.06);
-  }else{
-    [523.25,659.25,783.99,1046.5].forEach(function(f,i){
-      hornNote(f,d+i*0.11,0.46,0.18);
-    });
-    drumHit(d,0.26,false);
-    drumHit(d+0.22,0.2,false);
-    voice({freq:130.81,dur:0.85,vol:0.14,when:d,attack:0.01,hold:0.5,reverb:0.3,
-      partials:[[1,1,"sine",0],[2,0.35,"triangle",0]]});
-    var chordAt2=d+0.5;
-    [523.25,659.25,783.99,1046.5].forEach(function(f){
-      hornNote(f,chordAt2,1.15,0.1);
-    });
-    voice({freq:196,dur:1.1,vol:0.11,when:chordAt2,attack:0.01,hold:0.65,reverb:0.3,
-      partials:[[1,1,"sine",0],[2,0.35,"triangle",0]]});
-    drumHit(chordAt2,0.38,true);
-    noiseBurst({dur:0.8,vol:0.04,when:chordAt2,filterType:"highpass",freq:6200,attack:0.005,reverb:0.35});
-    [1568,2093,2637].forEach(function(f,i){ bellNote(f,chordAt2+0.12+i*0.08,0.04); });
-  }
+  var dur=grand?2.7:2.1;
+  applauseSound(d+0.02,dur,grand);
+  /* Low celebration drums under the applause. */
+  var drums=grand?[0,0.28,0.56,0.84,1.18,1.52,1.9]:[0,0.28,0.56,0.9];
+  drums.forEach(function(off,i){ drumHit(d+off,i===0?0.34:0.21+(i%2)*0.05,i===0); });
+  /* Short congratulatory melody, then a held chord. */
+  var run=grand?[392,523.25,659.25,783.99,1046.5]:[523.25,659.25,783.99,1046.5];
+  run.forEach(function(f,i){ hornNote(f,d+i*0.13,0.5,0.13); });
+  voice({freq:130.81,dur:1.0,vol:0.11,when:d,attack:0.012,hold:0.55,reverb:0.25,
+    partials:[[1,1,"sine",0],[2,0.35,"triangle",0]]});
+  var chordAt=d+run.length*0.13+0.06;
+  var chord=grand?[261.63,392,523.25,659.25,783.99,1046.5,1318.5]
+                 :[392,523.25,659.25,783.99,1046.5];
+  chord.forEach(function(f){ hornNote(f,chordAt,grand?1.8:1.35,0.065); });
+  drumHit(chordAt,0.34,true);
+  noiseBurst({dur:1.0,vol:0.028,when:chordAt,filterType:"highpass",freq:5400,attack:0.01,reverb:0.3});
+  [1568,2093,2637].forEach(function(f,i){ bellNote(f,chordAt+0.14+i*0.09,0.032); });
+  if(grand) bellNote(1568,chordAt+0.8,0.045);
 }
 /* Quiet UI feedback — never louder than the draw itself. */
 function uiClick(){
@@ -1553,14 +1624,16 @@ function uiBack(){
   });
 }
 /* Full preview for checking the venue speakers before the event: the same
-   shape as a real draw — accelerate, hold full speed, decelerate with a
-   heartbeat pause, stop ding, then the grand celebration. */
+   sound flow and timings as a real draw — gentle ticks densening while
+   accelerating, regular at full speed, sparser while decelerating,
+   lock-in ding, then the applause celebration. */
 var previewTimers=[], previewPlaying=false;
 function stopPreview(){
   previewTimers.forEach(function(id){ clearTimeout(id); });
   previewTimers=[];
   if(previewPlaying){
     previewPlaying=false;
+    if(!rolling) reelSoundMode="idle";
     var b=document.getElementById("soundPreview");
     if(b){ b.disabled=false; b.textContent="🎵 試聽音效"; }
   }
@@ -1573,11 +1646,12 @@ function previewSound(){
   previewPlaying=true;
   var btn=document.getElementById("soundPreview");
   btn.disabled=true; btn.textContent="🎵 試聽播放中…";
-  toast("試聽中：加速滾動 → 高速維持 → 減速 → 定格叮聲 → 中獎慶祝 🎉");
+  toast("試聽中：輕柔滴答加速 → 高速規律滴答 → 滴答變疏減速 → 停格叮聲 → 掌聲歡呼慶祝 🎉");
   startSound();
-  /* Simulate the reel: velocity profile integrated in small steps, one
-     clack scheduled each time a whole name passes the centre. */
-  var maxVel=15, accelT=1.5, sustainT=1.1, decelT=2.7;
+  /* Same profile as a real draw: 2.4s accelerate, hold, 4.6s decelerate.
+     One gentle tick each time a whole name passes the centre — denser
+     while accelerating, regular at full speed, sparser while slowing. */
+  var maxVel=16, accelT=2.4, sustainT=1.4, decelT=4.6;
   var total=accelT+sustainT+decelT, pos=0, lastIdx=0, step=0.016;
   function velAt(t){
     if(t<accelT){ var u=t/accelT; return maxVel*(u<0.5?4*u*u*u:1-Math.pow(-2*u+2,3)/2); }
@@ -1598,10 +1672,10 @@ function previewSound(){
     }
   }
   previewTimers.push(setTimeout(function(){ stopSound(); },Math.round((accelT+sustainT)*1000)));
-  previewTimers.push(setTimeout(function(){ heartbeatSound(0,0.2); },Math.round((total-0.95)*1000)));
-  previewTimers.push(setTimeout(function(){ heartbeatSound(0,0.26); },Math.round((total-0.45)*1000)));
+  previewTimers.push(setTimeout(function(){ heartbeatSound(0,0.05); },Math.round((total-0.95)*1000)));
+  previewTimers.push(setTimeout(function(){ heartbeatSound(0,0.06); },Math.round((total-0.45)*1000)));
   previewTimers.push(setTimeout(function(){ lockSound(); fanfare(true,0.18); },Math.round(total*1000)+120));
-  previewTimers.push(setTimeout(stopPreview,Math.round(total*1000)+2900));
+  previewTimers.push(setTimeout(stopPreview,Math.round(total*1000)+3100));
 }
 
 /* ---------- confetti ---------- */
@@ -1773,6 +1847,44 @@ function randomIndex(n){
   }
   return Math.floor(Math.random()*n);
 }
+/* Region-balanced winner pick, weighted by headcount: each region's fair
+   share of the prizes is its eligible headcount / total eligible (excluded
+   and already-won people are not in the pool, so they never count). The
+   prize goes to the region furthest behind its fair share — fair share ×
+   prizes drawn including this one, minus prizes that region has already
+   won — with ties broken at random; the person is then picked at random
+   inside that region. Bigger regions earn prizes proportionally sooner,
+   small regions still get their turn, and prizes spread across regions
+   instead of clustering in one. Everything is recomputed from the current
+   winners list on every draw, so redraw / delete-prize / full reset all
+   rebalance automatically. */
+function pickBalancedWinner(pool){
+  var groups={}, order=[];
+  pool.forEach(function(p){
+    var r=String(p.region==null?"":p.region);
+    if(!groups[r]){ groups[r]=[]; order.push(r); }
+    groups[r].push(p);
+  });
+  var wonByRegion={}, drawn=0;
+  state.prizes.forEach(function(prize){
+    var w=state.winners[prize.id];
+    if(!w) return;
+    drawn++;
+    var r=String(winnerMeta(w).region||"");
+    wonByRegion[r]=(wonByRegion[r]||0)+1;
+  });
+  var totalAfter=drawn+1; /* prizes handed out once this draw lands */
+  var best=null, candidates=[];
+  order.forEach(function(r){
+    var share=groups[r].length/pool.length;
+    var deficit=share*totalAfter-(wonByRegion[r]||0);
+    if(best===null||deficit>best+1e-9){ best=deficit; candidates=[r]; }
+    else if(Math.abs(deficit-best)<=1e-9){ candidates.push(r); }
+  });
+  var region=candidates[randomIndex(candidates.length)];
+  var members=groups[region];
+  return members[randomIndex(members.length)];
+}
 function reducedMotion(){
   return !!(window.matchMedia&&window.matchMedia("(prefers-reduced-motion: reduce)").matches);
 }
@@ -1834,7 +1946,7 @@ function startDraw(){
 function extractDraw(){
   if(!rolling||spinPhase!=="spinning"||!spin) return;
   if(performance.now()-spin.startedAt<600) return; /* double-tap guard */
-  var winner=spin.pool[randomIndex(spin.pool.length)];
+  var winner=pickBalancedWinner(spin.pool);
   spin.winner=winner;
   spinPhase="stopping";
   stopSound();
@@ -1897,7 +2009,7 @@ function spinFrame(now){
       var hbGap=Math.max(430,remaining*270);
       if(now-spin.lastHeartbeatAt>hbGap){
         spin.lastHeartbeatAt=now;
-        heartbeatSound(0,0.2+(3.4-remaining)*0.05);
+        heartbeatSound(0,0.05+(3.4-remaining)*0.008);
       }
     }
     if(su>=1){
@@ -2051,7 +2163,7 @@ function renderWall(){
 }
 function renderRegions(){
   var won=winnerPids();
-  document.getElementById("regionsBadge").textContent="涵蓋 "+state.regions.length+" 大區域";
+  document.getElementById("regionsBadge").textContent="涵蓋 "+state.regions.length+" 大區域・依各區參賽人數比例平衡分配獎項";
   document.getElementById("regionsGrid").innerHTML=state.regions.map(function(r){
     var total=state.participants.filter(function(p){return p.region===r;}).length;
     var remain=state.participants.filter(function(p){return p.region===r&&!won[p.id]&&!p.excluded;}).length;
