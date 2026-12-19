@@ -837,6 +837,52 @@
     .regions-card{padding:8px 14px}
     .region-cell .rcount{font-size:21px}
   }
+  /* ---------- 3D cylinder reel + two-stage draw button ----------
+     Names sit on a cylinder surface: JS places each row with rotateX /
+     translateZ by its distance from centre, so the middle row is largest
+     and gold while rows above/below shrink, fade and tilt away. */
+  .drum-box{
+    background:
+      radial-gradient(640px 280px at 50% 50%,rgba(18,185,129,.14),transparent 72%),
+      linear-gradient(180deg,#020f09 0%,#05301f 24%,#0a4a30 50%,#05301f 76%,#020f09 100%);
+  }
+  .drum-viewport{
+    perspective:920px;perspective-origin:50% 50%;
+    background:linear-gradient(180deg,rgba(0,0,0,.5),transparent 30%,rgba(255,224,138,.08) 50%,transparent 70%,rgba(0,0,0,.5));
+    -webkit-mask-image:linear-gradient(180deg,transparent 0,#000 12%,#000 88%,transparent 100%);
+            mask-image:linear-gradient(180deg,transparent 0,#000 12%,#000 88%,transparent 100%);
+  }
+  .drum-viewport::before{
+    content:"";position:absolute;inset:0;z-index:15;pointer-events:none;border-radius:10px;
+    background:linear-gradient(180deg,rgba(0,0,0,.62) 0%,rgba(0,0,0,.18) 24%,transparent 42%,rgba(255,240,190,.10) 50%,transparent 58%,rgba(0,0,0,.18) 76%,rgba(0,0,0,.62) 100%);
+  }
+  .drum-strip{position:absolute;inset:0;transform:none;transform-style:preserve-3d}
+  .drum-item{
+    position:absolute;left:0;right:0;top:50%;height:var(--item-h);
+    margin-top:calc(var(--item-h)/-2);transform-origin:50% 50%;
+    will-change:transform,opacity,filter;backface-visibility:hidden;
+  }
+  .drum-window{z-index:20}
+  .draw-btn{min-width:min(400px,92%)}
+  .draw-btn.extract{
+    color:#fff;background:linear-gradient(180deg,#ff5c7a,#e63946 55%,#c1121f);
+    box-shadow:0 8px 30px rgba(230,57,70,.5),inset 0 1px 0 #fff7;
+    animation:pulseRed 1s ease-in-out infinite;
+  }
+  .draw-btn.extract:hover:not(:disabled){box-shadow:0 12px 38px rgba(230,57,70,.62)}
+  .draw-btn.stopping{animation:none;cursor:wait}
+  .draw-btn.stopping:disabled{opacity:.94}
+  @keyframes pulseRed{0%,100%{box-shadow:0 8px 30px rgba(230,57,70,.45)}50%{box-shadow:0 8px 46px rgba(230,57,70,.8)}}
+  /* while the reel moves, lock every other stage control against mis-taps
+     (sound, volume and fullscreen stay usable) */
+  body.is-rolling [data-view],
+  body.is-rolling #soundPreview,
+  body.is-rolling .wall-actions button,
+  body.is-rolling #resetBtn,
+  body.is-rolling #demoClearLink{pointer-events:none;opacity:.45}
+  @media (prefers-reduced-motion:reduce){
+    .draw-btn.extract{animation:none}
+  }
 </style>
 </head>
 <body>
@@ -907,7 +953,7 @@
         <div class="demo-note" id="demoNote">目前是示範名單，可先試抽看看效果。正式活動前請到「參賽者名單管理」<button type="button" id="demoClearLink">一鍵清空換成正式名單</button></div>
 
         <div class="drum-box">
-          <p class="drum-hint" id="drumHint">點擊下方按鈕開始滾動抽獎</p>
+          <p class="drum-hint" id="drumHint">按「開始滾動」，準備好再按同一顆按鈕抽出得獎者</p>
           <div class="drum-viewport" id="drumViewport">
             <div class="drum-strip" id="drumStrip"></div>
             <div class="drum-window"></div>
@@ -915,13 +961,13 @@
         </div>
         <div class="win-banner" id="winBanner" aria-live="polite"></div>
 
-        <button class="draw-btn" id="drawBtn" type="button">🎲 開始抽獎</button>
+        <button class="draw-btn" id="drawBtn" type="button">▶ 開始滾動</button>
         <div class="action-menu" id="actionMenu" aria-label="抽獎後選單">
           <button class="btn dark" id="redrawBtn" type="button">🔄 重抽此獎項</button>
           <button class="btn green" id="nextPrizeBtn" type="button">⬇ 下一獎項</button>
           <button class="btn red-solid" id="allRedrawBtn" type="button">🔄 全部重新抽獎</button>
         </div>
-        <p class="key-hint" id="keyHint">小提示：按空白鍵也可以開始抽獎</p>
+        <p class="key-hint" id="keyHint">小提示：按空白鍵也可以開始滾動／抽出得獎者</p>
 
         <div class="prize-tabs" id="prizeTabs" aria-label="獎項切換"></div>
       </section>
@@ -1405,27 +1451,35 @@ function startSound(){
   });
   bellNote(1568,0.2,0.045);
 }
-/* Reel tick synced to the drum: dense & light when fast, pitch eases down and
-   each tick gets clearer as it slows; the last few names get a heartbeat drum. */
+/* Mechanical reel clack, one per name passing the centre window.
+   Density follows the reel: sparse while accelerating, a soft rapid
+   rattle at full speed (kept quiet so a long spin never gets annoying),
+   then clearer, slower clacks as it decelerates. vel = items/second. */
 var lastTickSoundAt=0;
-function tickSound(progress,remaining,force){
+function tickSound(vel,remaining,force){
   if(!state.soundOn) return;
   var now=(window.performance&&performance.now)?performance.now():Date.now();
-  if(!force){
-    var minGap=progress<0.5?55:(progress<0.8?40:0);
-    if(now-lastTickSoundAt<minGap) return;
-  }
+  if(!force&&now-lastTickSoundAt<42) return;
   lastTickSoundAt=now;
-  var freq=1150-progress*430;
-  voice({freq:freq,dur:0.045,vol:0.045+progress*0.05,attack:0.002,
-    filterFreq:3800,reverb:0.08,
-    partials:[[1,1,"triangle",0],[2,0.35,"sine",0]]});
-  noiseBurst({dur:0.03,vol:0.016,filterType:"bandpass",freq:freq*2.2,q:2.2,attack:0.001});
-  if(remaining!=null&&remaining>0&&remaining<=5){
-    var v=0.15+(5-remaining)*0.045;
-    drumHit(0,v,true);
-    if(remaining<=3) drumHit(0.15,v*0.55,true);
-  }
+  var speed=Math.max(0,Math.min(1,(vel||0)/16));
+  var freq=430+speed*260;
+  voice({freq:freq,dur:0.04,vol:0.05-speed*0.028,attack:0.0015,
+    filterFreq:2400,reverb:0.05,
+    partials:[[1,1,"triangle",0],[2.7,0.28,"sine",0]]});
+  noiseBurst({dur:0.028,vol:0.03-speed*0.016,filterType:"bandpass",
+    freq:1700+speed*900,q:1.4,attack:0.001});
+}
+/* Brake engaging when the operator presses 抽出得獎者: a soft clunk and a
+   descending whoosh, then the reel itself slows down. */
+function stopSound(){
+  if(!state.soundOn) return;
+  ensureAudio();
+  drumHit(0,0.26,true);
+  noiseBurst({dur:0.5,vol:0.055,filterType:"bandpass",freq:2400,freqEnd:650,q:1.1,attack:0.02,reverb:0.2});
+  [880,659.25].forEach(function(f,i){
+    voice({freq:f,dur:0.22,vol:0.07,when:0.05+i*0.09,attack:0.005,reverb:0.3,
+      partials:[[1,1,"triangle",0],[2,0.2,"sine",3]]});
+  });
 }
 /* Definite "locked in" thud the instant the drum stops. */
 function lockSound(){
@@ -1433,7 +1487,8 @@ function lockSound(){
   drumHit(0,0.5,true);
   voice({freq:196,freqEnd:147,dur:0.35,vol:0.15,attack:0.003,filterFreq:1600,reverb:0.3,
     partials:[[1,1,"triangle",0],[2.76,0.3,"sine",0]]});
-  bellNote(1318.5,0.02,0.07);
+  bellNote(1568,0.01,0.1);
+  bellNote(2093,0.03,0.055);
 }
 /* Victory fanfare: horn arpeggio up, chord landing, sparkle bells.
    Grand version (top / final prize): longer run, drum pattern, cymbal + cheer. */
@@ -1497,8 +1552,9 @@ function uiBack(){
       partials:[[1,1,"triangle",0],[2,0.18,"sine",0]]});
   });
 }
-/* Full preview for checking the venue speakers before the event:
-   launch -> reel slowing down -> heartbeat pause -> lock -> grand fanfare. */
+/* Full preview for checking the venue speakers before the event: the same
+   shape as a real draw — accelerate, hold full speed, decelerate with a
+   heartbeat pause, stop ding, then the grand celebration. */
 var previewTimers=[], previewPlaying=false;
 function stopPreview(){
   previewTimers.forEach(function(id){ clearTimeout(id); });
@@ -1510,29 +1566,42 @@ function stopPreview(){
   }
 }
 function previewSound(){
+  if(rolling){ toast("滾動抽獎中，先抽完這個獎項再試聽"); return; }
   if(!state.soundOn){ toast("音效目前是關閉的，先按「音效關」開啟"); return; }
   ensureAudio();
   stopPreview();
   previewPlaying=true;
   var btn=document.getElementById("soundPreview");
   btn.disabled=true; btn.textContent="🎵 試聽播放中…";
-  toast("試聽中：啟動 → 滾動減速 → 心跳停頓 → 定格 → 中獎慶祝 🎉");
+  toast("試聽中：加速滾動 → 高速維持 → 減速 → 定格叮聲 → 中獎慶祝 🎉");
   startSound();
-  var at=320, gap=58, total=2350;
-  while(at<total){
-    (function(scheduledAt){
-      previewTimers.push(setTimeout(function(){
-        var p=(scheduledAt-320)/(total-320);
-        var rem=p>0.86?Math.max(1,Math.round((1-p)*30)):99;
-        tickSound(p,rem,true);
-      },scheduledAt));
-    })(at);
-    at+=gap; gap*=1.085;
+  /* Simulate the reel: velocity profile integrated in small steps, one
+     clack scheduled each time a whole name passes the centre. */
+  var maxVel=15, accelT=1.5, sustainT=1.1, decelT=2.7;
+  var total=accelT+sustainT+decelT, pos=0, lastIdx=0, step=0.016;
+  function velAt(t){
+    if(t<accelT){ var u=t/accelT; return maxVel*(u<0.5?4*u*u*u:1-Math.pow(-2*u+2,3)/2); }
+    if(t<accelT+sustainT) return maxVel;
+    var w=Math.min(1,(t-accelT-sustainT)/decelT);
+    return maxVel*(1-w)*(1-w);
   }
-  previewTimers.push(setTimeout(function(){ heartbeatSound(0,0.24); },2520));
-  previewTimers.push(setTimeout(function(){ heartbeatSound(0,0.3); },2980));
-  previewTimers.push(setTimeout(function(){ lockSound(); fanfare(true,0.18); },3480));
-  previewTimers.push(setTimeout(stopPreview,6200));
+  for(var t=0;t<total;t+=step){
+    var v=velAt(t);
+    pos+=v*step;
+    if(Math.floor(pos)>lastIdx){
+      lastIdx=Math.floor(pos);
+      (function(scheduledAt,scheduledVel){
+        previewTimers.push(setTimeout(function(){
+          tickSound(scheduledVel,null,true);
+        },Math.round(scheduledAt*1000)));
+      })(t,v);
+    }
+  }
+  previewTimers.push(setTimeout(function(){ stopSound(); },Math.round((accelT+sustainT)*1000)));
+  previewTimers.push(setTimeout(function(){ heartbeatSound(0,0.2); },Math.round((total-0.95)*1000)));
+  previewTimers.push(setTimeout(function(){ heartbeatSound(0,0.26); },Math.round((total-0.45)*1000)));
+  previewTimers.push(setTimeout(function(){ lockSound(); fanfare(true,0.18); },Math.round(total*1000)+120));
+  previewTimers.push(setTimeout(stopPreview,Math.round(total*1000)+2900));
 }
 
 /* ---------- confetti ---------- */
@@ -1568,14 +1637,26 @@ function confetti(){
   requestAnimationFrame(frame);
 }
 
-/* ---------- drum ---------- */
+/* ---------- 3D cylinder drum ----------
+   Rows live on a cylinder surface. A continuous position (in name units)
+   drives every frame: each visible row is placed by its offset from the
+   centre with rotateX/translateZ, so the centre row is largest and gold
+   and rows above/below shrink, tilt away, fade and blur with speed.
+   Two-stage draw, same button in the same place:
+     ▶ 開始滾動  -> ease up to full speed and keep rolling until told
+     ■ 抽出得獎者 -> winner is picked at that press, then a long smooth
+                     deceleration (velocity-continuous) stops on them. */
 var rolling=false;
+var spinPhase="idle"; /* idle | spinning | stopping */
+var spin=null;
 var drumMode="idle"; /* idle | won */
 var lastWin=null;    /* {prize, winner} */
 var stripEl=document.getElementById("drumStrip");
+var DRUM_SLOTS=9, DRUM_STEP_DEG=32;
 function itemHeight(){
-  var first=stripEl.querySelector(".drum-item");
-  return first ? first.offsetHeight : 96;
+  var vp=document.getElementById("drumViewport");
+  var h=vp?vp.clientHeight/2.6:96;
+  return h>30?h:96;
 }
 function drumMetaText(it){
   if(!it||!it.region) return "";
@@ -1586,21 +1667,68 @@ function textUnits(str){
   String(str||"").split("").forEach(function(ch){ u+=ch.charCodeAt(0)<128?0.55:1; });
   return u;
 }
-function drumItemHTML(it,cls){
+function drumFitClass(it){
   var meta=drumMetaText(it);
   var units=textUnits(it.name)+(meta?textUnits(meta)*0.52+0.35:0);
-  var fit=units>21?" fit4":(units>18?" fit3":(units>15.5?" fit2":(units>13.2?" fit1":"")));
-  return '<div class="'+cls+fit+'"><span class="dname">'+esc(it.name)+'</span>'+
-    (meta?'<span class="dmeta">'+esc(meta)+'</span>':"")+'</div>';
+  return units>21?" fit4":(units>18?" fit3":(units>15.5?" fit2":(units>13.2?" fit1":"")));
+}
+function drumItemInnerHTML(it){
+  var meta=drumMetaText(it);
+  return '<span class="dname">'+esc(it.name)+'</span>'+
+    (meta?'<span class="dmeta">'+esc(meta)+'</span>':"");
+}
+function drumNodes(){
+  if(stripEl.children.length!==DRUM_SLOTS){
+    var html="";
+    for(var i=0;i<DRUM_SLOTS;i++) html+='<div class="drum-item"></div>';
+    stripEl.innerHTML=html;
+  }
+  return stripEl.children;
+}
+function mixColor(a,b,t){
+  return "rgb("+a.map(function(v,i){return Math.round(v+(b[i]-v)*t);}).join(",")+")";
+}
+/* Place the 9 pooled rows around float position pos. itemAt(index) returns
+   the participant (or null); winnerIndex (optional) forces the gold style. */
+function renderCylinder(pos,vel,itemAt,winnerIndex){
+  var nodes=drumNodes();
+  var h=itemHeight();
+  var radius=h*1.55;
+  var base=Math.floor(pos)-(DRUM_SLOTS-1)/2;
+  var reduced=window.matchMedia&&window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  for(var k=0;k<DRUM_SLOTS;k++){
+    var node=nodes[k];
+    var idx=base+k;
+    var it=itemAt(idx);
+    var offset=idx-pos;
+    if(!it||Math.abs(offset)>2.75){ node.style.visibility="hidden"; node._idx=null; continue; }
+    node.style.visibility="visible";
+    if(node._idx!==idx||node._key!==it.id+"|"+it.name+"|"+it.region+"|"+(it.coach||"")){
+      node._idx=idx;
+      node._key=it.id+"|"+it.name+"|"+it.region+"|"+(it.coach||"");
+      node.innerHTML=drumItemInnerHTML(it);
+    }
+    var isWinner=(winnerIndex!=null&&idx===winnerIndex);
+    node.className="drum-item"+drumFitClass(it)+(Math.abs(offset)<0.5?" center":"")+(isWinner?" winner":"");
+    var angle=offset*DRUM_STEP_DEG;
+    var rad=angle*Math.PI/180;
+    var y=Math.sin(rad)*radius;
+    var z=(Math.cos(rad)-1)*radius;
+    var dist=Math.min(2,Math.abs(offset));
+    var scale=1-0.13*dist;
+    node.style.transform="translateY("+y.toFixed(1)+"px) translateZ("+z.toFixed(1)+"px) rotateX("+(-angle).toFixed(2)+"deg) scale("+scale.toFixed(3)+")";
+    node.style.opacity=Math.max(0,Math.pow(1-Math.abs(offset)/2.65,1.25)).toFixed(3);
+    var blur=reduced?0:Math.min(3.4,(vel||0)*0.16)*(0.3+0.7*Math.min(1,Math.abs(offset)));
+    node.style.filter=blur>0.15?("blur("+blur.toFixed(2)+"px)"):"";
+    var glow=Math.pow(Math.max(0,1-Math.abs(offset)),1.4);
+    node.style.color=isWinner?"#ffe08a":mixColor([201,228,212],[255,224,138],glow);
+    node.style.zIndex=String(10-Math.round(Math.abs(offset)*2));
+  }
 }
 function setDrumItems(items, centerIndex, winnerIndex){
-  stripEl.innerHTML=items.map(function(it,i){
-    var cls="drum-item"+(i===centerIndex?" center":"")+(i===winnerIndex?" winner":"");
-    return drumItemHTML(it,cls);
-  }).join("");
-  var h=itemHeight();
-  var offset=(document.getElementById("drumViewport").clientHeight-h)/2;
-  stripEl.style.transform="translateY("+(offset-centerIndex*h)+"px)";
+  renderCylinder(centerIndex,0,function(idx){
+    return (idx>=0&&idx<items.length)?items[idx]:null;
+  },winnerIndex);
 }
 function renderDrumIdle(){
   var pool=eligible();
@@ -1634,7 +1762,7 @@ function renderDrumIdle(){
   var top2=shuffled[0]||{name:""};
   var bottom2=shuffled[1]||shuffled[0]||{name:""};
   setDrumItems([top2,{name:"準備就緒"},bottom2],1,-1);
-  hint.textContent="點擊下方按鈕開始滾動抽獎";
+  hint.textContent="按「開始滾動」，準備好再按同一顆按鈕抽出得獎者";
 }
 
 function randomIndex(n){
@@ -1645,7 +1773,27 @@ function randomIndex(n){
   }
   return Math.floor(Math.random()*n);
 }
-
+function reducedMotion(){
+  return !!(window.matchMedia&&window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+}
+/* The reel sequence is generated on demand and can roll indefinitely;
+   no two neighbours repeat when the pool allows it. */
+function spinItemAt(idx){
+  if(!spin) return null;
+  if(idx<0) idx=0;
+  while(spin.seq.length<=idx){
+    var pick=spin.pool[randomIndex(spin.pool.length)];
+    var prev=spin.seq[spin.seq.length-1];
+    if(prev&&prev.id===pick.id&&spin.pool.length>1){
+      pick=spin.pool[(spin.pool.indexOf(pick)+1)%spin.pool.length];
+    }
+    spin.seq.push(pick);
+  }
+  return spin.seq[idx];
+}
+function setRollingLock(on){
+  document.body.classList.toggle("is-rolling",!!on);
+}
 function startDraw(){
   if(rolling) return;
   var prize=currentPrize();
@@ -1658,69 +1806,128 @@ function startDraw(){
   startSound();
   lastTickSoundAt=0;
   rolling=true;
+  spinPhase="spinning";
   drumMode="idle"; lastWin=null;
-  var btn=document.getElementById("drawBtn");
-  btn.disabled=true; btn.classList.add("rolling"); btn.textContent="🎰 滾動抽獎中…";
+  var reduced=reducedMotion();
+  spin={
+    prize:prize, pool:pool, seq:[], pos:0, vel:0,
+    maxVel:reduced?7:16, accelT:reduced?1.2:2.4,
+    startedAt:performance.now(), lastTime:performance.now(),
+    lastTickIndex:0, reachedMax:false, winner:null,
+    stopStart:0, stopFrom:0, stopTarget:0, stopDuration:0, stopM0:3,
+    lastHeartbeatAt:0, raf:0
+  };
+  /* Seed the reel so the rows around the centre are already filled. */
+  for(var i=0;i<8;i++) spinItemAt(i);
+  setRollingLock(true);
   document.getElementById("winBanner").textContent="";
-  document.getElementById("drumHint").textContent="好運滾動中，敬請期待…";
-  var badge=document.getElementById("stageBadge");
-  badge.textContent="🎰 滾動抽獎中…"; badge.classList.remove("stage-badge-won");
+  document.getElementById("drumHint").textContent="滾動加速中…準備好就按同一顆按鈕「抽出得獎者」";
   document.getElementById("actionMenu").classList.remove("show");
-  btn.style.display="";
+  renderStageHead();
   renderPrizeTabs();
-
-  var winner=pool[randomIndex(pool.length)];
-  var reduced=window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  var count=reduced?14:64;
-  var seq=[];
-  for(var i=0;i<count-1;i++){
-    var pick=pool[randomIndex(pool.length)];
-    if(i>0 && seq[i-1].id===pick.id && pool.length>1) pick=pool[(pool.indexOf(pick)+1)%pool.length];
-    seq.push(pick);
+  spin.raf=requestAnimationFrame(spinFrame);
+}
+/* Second press on the same button: the winner is decided now, then the
+   reel decelerates over ~4.6s. Distance follows from the current speed
+   (easeOutCubic shape), rounded up to a whole name so the stop is exact
+   and velocity stays continuous even if pressed while still accelerating. */
+function extractDraw(){
+  if(!rolling||spinPhase!=="spinning"||!spin) return;
+  if(performance.now()-spin.startedAt<600) return; /* double-tap guard */
+  var winner=spin.pool[randomIndex(spin.pool.length)];
+  spin.winner=winner;
+  spinPhase="stopping";
+  stopSound();
+  var reduced=reducedMotion();
+  var duration=reduced?2200:4600;
+  var v0=Math.max(spin.vel,0.4);
+  var target=Math.ceil(spin.pos+v0*(duration/1000)/3);
+  target=Math.max(target,Math.ceil(spin.pos+0.001)+8);
+  spin.stopStart=performance.now();
+  spin.stopFrom=spin.pos;
+  spin.stopTarget=target;
+  spin.stopDuration=duration;
+  spin.stopM0=v0*(duration/1000)/(target-spin.pos);
+  if(spin.stopM0>3) spin.stopM0=3;
+  /* Land exactly on the winner, with a different name either side. */
+  spinItemAt(target+1);
+  spin.seq[target]=winner;
+  if(spin.seq[target-1]&&spin.seq[target-1].id===winner.id&&spin.pool.length>1){
+    spin.seq[target-1]=spin.pool[(spin.pool.indexOf(winner)+1)%spin.pool.length];
   }
-  if(seq[count-2] && seq[count-2].id===winner.id && pool.length>1){
-    seq[count-2]=pool[(pool.indexOf(winner)+1)%pool.length];
+  if(spin.seq[target+1]&&spin.seq[target+1].id===winner.id&&spin.pool.length>1){
+    spin.seq[target+1]=spin.pool[(spin.pool.indexOf(winner)+1)%spin.pool.length];
   }
-  seq.push(winner);
-
-  stripEl.innerHTML=seq.map(function(p){
-    return drumItemHTML(p,"drum-item");
-  }).join("");
-  var h=itemHeight();
-  var startY=(document.getElementById("drumViewport").clientHeight-h)/2; /* first item centered */
-  var endY=startY-(count-1)*h;       /* winner centered */
-  stripEl.style.transform="translateY("+startY+"px)";
-
-  var duration=reduced?900:5600;
-  var startTime=null, lastTickIndex=-1, lastHeartbeatAt=0;
-  function easeOutQuint(t){ return 1-Math.pow(1-t,5); }
-  function frame(now){
-    if(!startTime) startTime=now;
-    var t=Math.min(1,(now-startTime)/duration);
-    var eased=easeOutQuint(t);
-    var y=startY+(endY-startY)*eased;
-    stripEl.style.transform="translateY("+y+"px)";
-    var idx=Math.round((startY-y)/h);
-    if(idx!==lastTickIndex && t<1){
-      lastTickIndex=idx;
-      tickSound(t,(count-1)-idx);
+  document.getElementById("drumHint").textContent="慢慢減速中，得獎者即將揭曉…";
+  renderStageHead();
+}
+function spinFrame(now){
+  if(!spin) return;
+  var dt=Math.min(0.05,Math.max(0,(now-spin.lastTime)/1000));
+  spin.lastTime=now;
+  if(spinPhase==="spinning"){
+    var elapsed=(now-spin.startedAt)/1000;
+    var u=Math.min(1,elapsed/spin.accelT);
+    spin.vel=spin.maxVel*(u<0.5?4*u*u*u:1-Math.pow(-2*u+2,3)/2);
+    spin.pos+=spin.vel*dt;
+    if(u>=1&&!spin.reachedMax){
+      spin.reachedMax=true;
+      document.getElementById("drumHint").textContent="已達最快速度持續滾動中，準備好就按「抽出得獎者」";
+      renderStageHead();
     }
-    /* Final slow settle: heartbeat drums fill the pause before the lock-in. */
-    if(!reduced&&t>0.7&&t<0.995){
-      var hbGap=760-(t-0.7)*720;
-      if(now-lastHeartbeatAt>hbGap){
-        lastHeartbeatAt=now;
-        heartbeatSound(0,0.2+(t-0.7)*0.35);
+    /* Keep the sequence short on a long spin by rebasing the index. */
+    if(spin.pos>4000){
+      var shift=Math.floor(spin.pos)-8;
+      spin.seq=spin.seq.slice(shift);
+      spin.pos-=shift;
+      spin.lastTickIndex-=shift;
+      Array.prototype.forEach.call(stripEl.children,function(n){ n._idx=null; });
+    }
+  }else if(spinPhase==="stopping"){
+    var su=Math.min(1,(now-spin.stopStart)/spin.stopDuration);
+    var m0=spin.stopM0;
+    /* Cubic Hermite: f(0)=0, f(1)=1, f'(0)=m0 (matches current speed),
+       f'(1)=0 — a long, smooth settle with a heartbeat pause at the end. */
+    var f=m0*(su-2*su*su+su*su*su)+(3*su*su-2*su*su*su);
+    var df=m0*(1-4*su+3*su*su)+(6*su-6*su*su);
+    spin.pos=spin.stopFrom+(spin.stopTarget-spin.stopFrom)*f;
+    spin.vel=Math.max(0,(spin.stopTarget-spin.stopFrom)/ (spin.stopDuration/1000)*df);
+    var remaining=spin.stopTarget-spin.pos;
+    if(su<0.995&&remaining<3.4&&remaining>0.02){
+      var hbGap=Math.max(430,remaining*270);
+      if(now-spin.lastHeartbeatAt>hbGap){
+        spin.lastHeartbeatAt=now;
+        heartbeatSound(0,0.2+(3.4-remaining)*0.05);
       }
     }
-    if(t<1){ requestAnimationFrame(frame); }
-    else finishDraw(prize,winner);
+    if(su>=1){
+      spin.pos=spin.stopTarget;
+      spin.vel=0;
+      renderCylinder(spin.pos,0,spinItemAt,spin.stopTarget);
+      var prize=spin.prize, winner=spin.winner;
+      spin=null;
+      finishDraw(prize,winner);
+      return;
+    }
   }
-  requestAnimationFrame(frame);
+  var idx=Math.floor(spin.pos);
+  if(idx!==spin.lastTickIndex){
+    spin.lastTickIndex=idx;
+    tickSound(spin.vel,null);
+  }
+  renderCylinder(spin.pos,spin.vel,spinItemAt,null);
+  spin.raf=requestAnimationFrame(spinFrame);
+}
+function onDrawButton(){
+  if(spinPhase==="spinning") extractDraw();
+  else if(spinPhase==="stopping") return;
+  else startDraw();
 }
 
 function finishDraw(prize,winner){
   rolling=false;
+  spinPhase="idle";
+  setRollingLock(false);
   var record={pid:winner.id,name:winner.name,region:winner.region,coach:winner.coach||"",at:new Date().toISOString()};
   state.winners[prize.id]=record;
   state.currentPrizeId=prize.id;
@@ -1769,11 +1976,25 @@ function renderStageHead(){
   amtEl.textContent="獎金 "+money(prize.amount);
   var won=!!state.winners[prize.id];
   if(rolling){
-    badge.textContent="🎰 滾動抽獎中…"; badge.classList.remove("stage-badge-won");
+    badge.classList.remove("stage-badge-won");
     btn.style.display=""; menu.classList.remove("show"); keyHint.style.display="";
+    if(spinPhase==="stopping"){
+      badge.textContent="🎰 減速中…得獎者即將揭曉";
+      btn.disabled=true;
+      btn.classList.remove("rolling");
+      btn.classList.add("extract","stopping");
+      btn.textContent="■ 減速揭曉中…";
+    }else{
+      badge.textContent=(spin&&spin.reachedMax)?"🎰 高速滾動中…":"🎰 加速滾動中…";
+      btn.disabled=false;
+      btn.classList.remove("rolling","stopping");
+      btn.classList.add("extract");
+      btn.textContent="■ 抽出得獎者";
+    }
     return;
   }
   if(won){
+    btn.classList.remove("extract","stopping","rolling");
     badge.textContent="🎉 恭喜中獎（已排除其他獎項資格）";
     badge.classList.add("stage-badge-won");
     btn.style.display="none";
@@ -1789,12 +2010,12 @@ function renderStageHead(){
   badge.classList.remove("stage-badge-won");
   btn.style.display=""; menu.classList.remove("show"); keyHint.style.display="";
   var pool=eligible().length;
-  btn.classList.remove("rolling");
+  btn.classList.remove("rolling","extract","stopping");
   if(pool===0){
     btn.disabled=true; btn.textContent="尚無可抽名單";
   }else{
     btn.disabled=false;
-    btn.textContent="🎲 開始抽獎";
+    btn.textContent="▶ 開始滾動";
   }
 }
 function renderPrizeTabs(){
@@ -2048,6 +2269,7 @@ function renderAll(){
 
 /* ---------- view switching ---------- */
 function switchView(name){
+  if(rolling){ toast("滾動抽獎中，先抽完這個獎項再切換頁面"); return; }
   ["stage","people","settings"].forEach(function(v){
     document.getElementById("view-"+v).classList.toggle("show",v===name);
   });
@@ -2058,7 +2280,7 @@ function switchView(name){
   window.scrollTo({top:0,behavior:"smooth"});
 }
 Array.prototype.forEach.call(document.querySelectorAll("[data-view]"),function(el){
-  el.addEventListener("click",function(){ uiClick(); switchView(el.getAttribute("data-view")); });
+  el.addEventListener("click",function(){ if(rolling) return; uiClick(); switchView(el.getAttribute("data-view")); });
 });
 
 /* ---------- top bar actions ---------- */
@@ -2079,7 +2301,7 @@ volumeSliderEl.addEventListener("change",function(){
   if(state.soundOn&&audioVolume()>0) uiClick();
 });
 /* Browsers only allow audio after a user gesture: create/resume on first tap
-   anywhere, so pressing 開始抽獎 always has sound ready. */
+   anywhere, so pressing 開始滾動 always has sound ready. */
 document.addEventListener("pointerdown",function(){
   if(state.soundOn) ensureAudio();
 });
@@ -2104,7 +2326,7 @@ window.addEventListener("resize",function(){
   clearTimeout(drumResizeTimer);
   drumResizeTimer=setTimeout(renderDrumIdle,120);
 });
-document.getElementById("drawBtn").addEventListener("click",startDraw);
+document.getElementById("drawBtn").addEventListener("click",onDrawButton);
 document.addEventListener("keydown",function(e){
   if(e.code!=="Space"&&e.key!==" ") return;
   var tag=(document.activeElement&&document.activeElement.tagName)||"";
@@ -2118,7 +2340,7 @@ document.addEventListener("keydown",function(e){
     if(nb && !nb.disabled) nb.click();
     return;
   }
-  startDraw();
+  onDrawButton();
 });
 document.getElementById("demoClearLink").addEventListener("click",function(){ switchView("people"); });
 
@@ -2136,6 +2358,7 @@ function csvCell(v){
   return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v;
 }
 document.getElementById("exportCsvBtn").addEventListener("click",function(){
+  if(rolling) return;
   var rows=[["獎項","獎金","得獎者","區域","指導教練","抽出時間"]];
   state.prizes.slice().reverse().forEach(function(p){
     var w=state.winners[p.id];
@@ -2160,6 +2383,7 @@ function copyText(text,okMsg){
   }else fallback();
 }
 document.getElementById("copyWinnersBtn").addEventListener("click",function(){
+  if(rolling) return;
   var lines=["🏆 P-ONE 團隊 體重管理挑戰賽 現金特別獎得獎名單"];
   state.prizes.slice().reverse().forEach(function(p){
     var w=state.winners[p.id];
